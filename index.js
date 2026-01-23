@@ -430,7 +430,9 @@ app.get("/admin/users", verifyToken, async (req, res) => {
 
   try {
     const users = await User.find({}, "-password");
+    console.log(users);
     res.json(users);
+
   } catch (err) {
     res.status(500).json({ message: "Failed to fetch users" });
   }
@@ -731,3 +733,8 @@ const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => {
   console.log(`🚀 Server running with Socket.IO on http://localhost:${PORT}`);
 });
+
+
+
+
+
