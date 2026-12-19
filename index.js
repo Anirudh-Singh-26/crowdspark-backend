@@ -1,6 +1,10 @@
 const express = require("express");
 const mongoose = require("mongoose");
+const dns = require("dns");
 const dotenv = require("dotenv");
+
+// Prefer IPv4 for MongoDB Atlas SRV DNS resolution in containerized hosts (e.g. Render)
+dns.setDefaultResultOrder("ipv4first");
 const cors = require("cors");
 const helmet = require("helmet");
 const crypto = require("crypto");
@@ -37,26 +41,40 @@ app.use(express.json({ limit: "1mb" }));
 app.use(cookieParser());
 
 // --------------------- CORS CONFIG (ALLOW SPECIFIC ORIGINS + CREDENTIALS) ---------------------
+const normalizeOrigin = (val) =>
+  typeof val === "string"
+    ? val.trim().replace(/^["']|["']$/g, "").replace(/\/$/, "")
+    : "";
+
 const extraOrigins = (process.env.FRONTEND_URLS || "")
   .split(",")
-  .map((o) => o.trim().replace(/\/$/, ""))
+  .map(normalizeOrigin)
   .filter(Boolean);
 
 const allowedOrigins = [
-  (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/$/, ""),
+  normalizeOrigin(process.env.FRONTEND_URL) || "http://localhost:5173",
   "https://crowdspark-frontend-gamma.vercel.app",
   ...extraOrigins,
 ];
 
+const isOriginAllowed = (origin) => {
+  if (!origin) return true;
+  const normalized = normalizeOrigin(origin);
+  if (allowedOrigins.includes(normalized)) return true;
+  if (/^https:\/\/crowdspark-frontend[a-z0-9-]*\.vercel\.app$/i.test(normalized)) {
+    return true;
+  }
+  return false;
+};
+
 app.use(
   cors({
     origin: function (origin, callback) {
-      // allow requests with no origin (like mobile apps, Postman, server-to-server)
-      if (!origin) return callback(null, true);
-      if (allowedOrigins.indexOf(origin) !== -1) {
+      if (isOriginAllowed(origin)) {
         return callback(null, true);
       }
-      return callback(new Error("CORS policy: This origin is not allowed"));
+      console.warn("CORS blocked origin:", origin);
+      return callback(null, false);
     },
     credentials: true, // enable Access-Control-Allow-Credentials
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -71,13 +89,24 @@ app.use(
 );
 // -----------------------------------------------------------------------------------------------
 
-const uri = process.env.MONGO_URI;
-mongoose
-  .connect(uri)
-  .then(() => console.log("MongoDB connected successfully"))
-  .catch((err) => {
-    console.error("MongoDB connection failed:", err.message);
-  });
+const uri = process.env.MONGO_URI.trim().replace(/^["']|["']$/g, "");
+const connectWithRetry = () => {
+  mongoose
+    .connect(uri, { serverSelectionTimeoutMS: 5000 })
+    .then(() => console.log("MongoDB connected successfully"))
+    .catch((err) => {
+      console.error("MongoDB connection failed:", err.message);
+      setTimeout(connectWithRetry, 5000);
+    });
+};
+connectWithRetry();
+
+app.use((req, res, next) => {
+  if (req.path === "/api/ping" || mongoose.connection.readyState === 1) {
+    return next();
+  }
+  return res.status(503).json({ message: "Database temporarily unavailable" });
+});
 
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "7d";
 const COOKIE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -698,7 +727,10 @@ const server = http.createServer(app);
 // --------------------- SOCKET.IO (CORS uses same allowedOrigins) ---------------------
 const io = new Server(server, {
   cors: {
-    origin: allowedOrigins,
+    origin: (origin, callback) => {
+      if (isOriginAllowed(origin)) return callback(null, true);
+      return callback(null, false);
+    },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   },
