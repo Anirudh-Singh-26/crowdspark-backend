@@ -2,10 +2,11 @@ const express = require("express");
 const mongoose = require("mongoose");
 const dotenv = require("dotenv");
 const cors = require("cors");
+const helmet = require("helmet");
+const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const cookieParser = require("cookie-parser");
-const { v4: uuidv4 } = require("uuid");
 const { verifyToken } = require("./middleware/verifyToken");
 
 const User = require("./models/User");
@@ -30,14 +31,21 @@ const razorpay = new Razorpay({
 });
 
 const app = express();
-app.use(express.json());
+app.set("trust proxy", 1);
+app.use(helmet());
+app.use(express.json({ limit: "1mb" }));
 app.use(cookieParser());
 
 // --------------------- CORS CONFIG (ALLOW SPECIFIC ORIGINS + CREDENTIALS) ---------------------
+const extraOrigins = (process.env.FRONTEND_URLS || "")
+  .split(",")
+  .map((o) => o.trim().replace(/\/$/, ""))
+  .filter(Boolean);
+
 const allowedOrigins = [
-  process.env.FRONTEND_URL || "http://localhost:5173",
+  (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/$/, ""),
   "https://crowdspark-frontend-gamma.vercel.app",
-  // add other allowed frontend origins here if needed
+  ...extraOrigins,
 ];
 
 app.use(
@@ -71,20 +79,55 @@ mongoose
     console.error("MongoDB connection failed:", err.message);
   });
 
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "7d";
+const COOKIE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+const getCookieOptions = (maxAge = COOKIE_MAX_AGE_MS) => ({
+  httpOnly: true,
+  secure: process.env.NODE_ENV === "production",
+  sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+  path: "/",
+  maxAge,
+});
+
 const generateToken = (user) => {
   return jwt.sign(
     { id: user._id, username: user.username, role: user.role },
     process.env.JWT_SECRET,
-    { expiresIn: process.env.JWT_EXPIRES_IN }
+    { expiresIn: JWT_EXPIRES_IN }
   );
 };
+
+const isNonEmptyString = (val) =>
+  typeof val === "string" && val.trim().length > 0;
+
+const isValidEmail = (val) =>
+  typeof val === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val.trim());
+
+const isValidHttpUrl = (val) => {
+  if (typeof val !== "string") return false;
+  try {
+    const parsed = new URL(val);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+};
+
+const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
 
 const rateLimit = require("express-rate-limit");
 
 const limiter = rateLimit({
-  windowMs: 1 * 60 * 1000, // 1 minutes
+  windowMs: 1 * 60 * 1000, // 1 minute
   max: 200, // limit each IP to 200 requests per windowMs
   message: "Too many requests, please try again later.",
+});
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 20, // limit auth attempts per IP
+  message: { message: "Too many authentication attempts, please try again later." },
 });
 
 app.use(limiter);
@@ -92,52 +135,71 @@ app.use(limiter);
 //  Routes
 
 // Register
-app.post("/register", async (req, res) => {
+app.post("/register", authLimiter, async (req, res) => {
   const { username, email, password, role } = req.body;
 
+  if (
+    !isNonEmptyString(username) ||
+    username.trim().length < 2 ||
+    !isValidEmail(email) ||
+    typeof password !== "string" ||
+    password.length < 6
+  ) {
+    return res.status(400).json({
+      message:
+        "Valid username (min 2 chars), email, and password (min 6 chars) are required",
+    });
+  }
+
+  // Allow only specific roles to be assigned manually (safe fallback)
+  const allowedRoles = ["backer", "campaignOwner"];
+  if (!allowedRoles.includes(role)) {
+    return res.status(400).json({ message: "Invalid role selected" });
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedUsername = username.trim();
+
   try {
-    const exists = await User.findOne({ email });
-    if (exists)
-      return res.status(400).json({ message: "Email already registered" });
+    const exists = await User.findOne({
+      $or: [{ email: normalizedEmail }, { username: normalizedUsername }],
+    });
+    if (exists) {
+      return res
+        .status(400)
+        .json({ message: "Email or username already registered" });
+    }
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Allow only specific roles to be assigned manually (safe fallback)
-    const allowedRoles = ["backer", "campaignOwner"];
-    if (!allowedRoles.includes(role)) {
-      return res.status(400).json({ message: "Invalid role selected" });
-    }
-
     const user = await User.create({
-      username,
-      email,
+      username: normalizedUsername,
+      email: normalizedEmail,
       password: hashedPassword,
       role,
     });
 
     const token = generateToken(user);
 
-    res.cookie("token", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-      path: "/",
-    });
+    res.cookie("token", token, getCookieOptions());
 
     res.status(201).json({ message: "Registered successfully" });
   } catch (err) {
-    console.error(err);
+    console.error("Register error:", err.message);
     res.status(500).json({ message: "Server error" });
   }
 });
 
 // Login
-app.post("/login", async (req, res) => {
+app.post("/login", authLimiter, async (req, res) => {
   const { email, password } = req.body;
 
+  if (!isValidEmail(email) || typeof password !== "string" || !password) {
+    return res.status(400).json({ message: "Invalid email or password" });
+  }
+
   try {
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email: email.trim().toLowerCase() });
     if (!user)
       return res.status(400).json({ message: "Invalid email or password" });
 
@@ -147,13 +209,7 @@ app.post("/login", async (req, res) => {
 
     const token = generateToken(user);
 
-    res.cookie("token", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-      path: "/", // ensure cookie path matches
-      maxAge: 60 * 60 * 1000, // 1 hour
-    });
+    res.cookie("token", token, getCookieOptions());
 
     res.status(200).json({ message: "Login successful" });
   } catch (err) {
@@ -162,35 +218,69 @@ app.post("/login", async (req, res) => {
 });
 
 // MULTER AND CLOUDINARY
+const ALLOWED_IMAGE_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+
 const storage = multer.memoryStorage();
-const upload = multer({ storage });
-
-app.post("/upload", upload.single("image"), async (req, res) => {
-  try {
-    if (!req.file)
-      return res.status(400).json({ message: "No image provided" });
-
-    const bufferStream = new Readable();
-    bufferStream.push(req.file.buffer);
-    bufferStream.push(null);
-
-    let cld_upload_stream = cloudinary.uploader.upload_stream(
-      { folder: "crowdspark_campaigns" },
-      (error, result) => {
-        if (error) {
-          console.error("Cloudinary upload error:", error);
-          return res.status(500).json({ message: "Upload failed" });
-        }
-        return res.status(200).json({ imageUrl: result.secure_url });
-      }
-    );
-
-    bufferStream.pipe(cld_upload_stream);
-  } catch (err) {
-    console.error("Image upload error:", err);
-    res.status(500).json({ message: "Error uploading image" });
-  }
+const upload = multer({
+  storage,
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB max
+  fileFilter: (req, file, cb) => {
+    if (ALLOWED_IMAGE_TYPES.has(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error("Only JPEG, PNG, WEBP, and GIF images are allowed"));
+    }
+  },
 });
+
+app.post(
+  "/upload",
+  verifyToken,
+  (req, res, next) => {
+    if (!["campaignOwner", "admin"].includes(req.user.role)) {
+      return res.status(403).json({
+        message: "Only campaign owners or admins can upload images",
+      });
+    }
+    upload.single("image")(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({ message: err.message || "Invalid file" });
+      }
+      next();
+    });
+  },
+  async (req, res) => {
+    try {
+      if (!req.file)
+        return res.status(400).json({ message: "No image provided" });
+
+      const bufferStream = new Readable();
+      bufferStream.push(req.file.buffer);
+      bufferStream.push(null);
+
+      let cld_upload_stream = cloudinary.uploader.upload_stream(
+        { folder: "crowdspark_campaigns" },
+        (error, result) => {
+          if (error) {
+            console.error("Cloudinary upload error:", error);
+            return res.status(500).json({ message: "Upload failed" });
+          }
+          return res.status(200).json({ imageUrl: result.secure_url });
+        }
+      );
+
+      bufferStream.pipe(cld_upload_stream);
+    } catch (err) {
+      console.error("Image upload error:", err);
+      res.status(500).json({ message: "Error uploading image" });
+    }
+  }
+);
 
 // Protected route
 app.get("/me", verifyToken, async (req, res) => {
@@ -208,19 +298,10 @@ app.get("/me", verifyToken, async (req, res) => {
 
 // Logout
 app.post("/logout", (req, res) => {
-  console.log("🔒 [Logout] Incoming logout request");
-  console.log("🍪 Existing token cookie:", req.cookies.token);
-
   res.cookie("token", "", {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-    path: "/", // Ensure it's same path as set in login
+    ...getCookieOptions(0),
     expires: new Date(0),
-    maxAge: 0,
   });
-
-  console.log("🚫 [Logout] Cookie cleared");
 
   res.status(200).json({ message: "Logged out successfully" });
 });
@@ -237,10 +318,19 @@ app.post("/campaigns", verifyToken, async (req, res) => {
       });
     }
 
-    if (!title || !description || !goalAmount || !deadline || !image) {
+    const parsedGoal = Number(goalAmount);
+    if (
+      !isNonEmptyString(title) ||
+      !isNonEmptyString(description) ||
+      !isNonEmptyString(category) ||
+      !Number.isFinite(parsedGoal) ||
+      parsedGoal <= 0 ||
+      !deadline ||
+      !isValidHttpUrl(image)
+    ) {
       return res
         .status(400)
-        .json({ message: "All required fields must be filled" });
+        .json({ message: "All required fields must be valid" });
     }
 
     const deadlineDate = new Date(deadline);
@@ -248,7 +338,10 @@ app.post("/campaigns", verifyToken, async (req, res) => {
       return res.status(400).json({ message: "Invalid or past deadline" });
     }
 
-    const exists = await Campaign.findOne({ title, owner: req.user.id });
+    const exists = await Campaign.findOne({
+      title: title.trim(),
+      owner: req.user.id,
+    });
     if (exists) {
       return res
         .status(409)
@@ -256,12 +349,12 @@ app.post("/campaigns", verifyToken, async (req, res) => {
     }
 
     const campaign = await Campaign.create({
-      title,
-      description,
-      goalAmount,
+      title: title.trim(),
+      description: description.trim(),
+      goalAmount: parsedGoal,
       raisedAmount: 0,
-      deadline,
-      category,
+      deadline: deadlineDate,
+      category: category.trim(),
       image,
       status: "active",
       owner: req.user.id,
@@ -286,14 +379,14 @@ app.post("/campaigns", verifyToken, async (req, res) => {
 
 // Razor pay Routes
 app.post("/create-order", verifyToken, async (req, res) => {
-  const { amount } = req.body;
+  const parsedAmount = Number(req.body.amount);
 
-  if (!amount || isNaN(amount)) {
+  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
     return res.status(400).json({ message: "Invalid amount" });
   }
 
   const options = {
-    amount: amount * 100, // Razorpay accepts amount in paisa
+    amount: Math.round(parsedAmount * 100), // Razorpay accepts amount in paisa
     currency: "INR",
     receipt: `receipt_order_${Date.now()}`,
     payment_capture: 1,
@@ -305,6 +398,7 @@ app.post("/create-order", verifyToken, async (req, res) => {
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
+      keyId: process.env.RAZORPAY_KEY_ID,
     });
   } catch (err) {
     console.error("Failed to create Razorpay order:", err);
@@ -314,19 +408,69 @@ app.post("/create-order", verifyToken, async (req, res) => {
 
 // All Transactions
 app.post("/transactions", verifyToken, async (req, res) => {
-  const { campaignId, amount, message } = req.body;
+  const { campaignId, amount, message, paymentId, orderId, signature } =
+    req.body;
 
   if (!req.user || !req.user.id) {
     return res.status(401).json({ message: "Unauthorized. Invalid token." });
   }
 
+  const parsedAmount = Number(amount);
+  if (
+    !isValidObjectId(campaignId) ||
+    !Number.isFinite(parsedAmount) ||
+    parsedAmount <= 0 ||
+    !isNonEmptyString(paymentId) ||
+    !isNonEmptyString(orderId) ||
+    !isNonEmptyString(signature)
+  ) {
+    return res.status(400).json({ message: "Invalid payment payload" });
+  }
+
   try {
+    // 1. Verify Razorpay HMAC signature
+    const expectedSignature = crypto
+      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update(`${orderId}|${paymentId}`)
+      .digest("hex");
+
+    const sigBuffer = Buffer.from(signature, "utf8");
+    const expectedBuffer = Buffer.from(expectedSignature, "utf8");
+
+    if (
+      sigBuffer.length !== expectedBuffer.length ||
+      !crypto.timingSafeEqual(sigBuffer, expectedBuffer)
+    ) {
+      return res.status(400).json({ message: "Invalid payment signature" });
+    }
+
+    // 2. Verify payment status & amount directly with Razorpay
+    const payment = await razorpay.payments.fetch(paymentId);
+    if (
+      !payment ||
+      payment.order_id !== orderId ||
+      !["captured", "authorized"].includes(payment.status) ||
+      payment.amount !== Math.round(parsedAmount * 100)
+    ) {
+      return res
+        .status(400)
+        .json({ message: "Payment verification failed with Razorpay" });
+    }
+
+    // 3. Prevent duplicate replay of the same paymentId
+    const existingTx = await Transaction.findOne({ paymentId });
+    if (existingTx) {
+      return res
+        .status(409)
+        .json({ message: "Payment has already been recorded" });
+    }
+
     const campaign = await Campaign.findById(campaignId);
     if (!campaign) {
       return res.status(404).json({ message: "Campaign not found" });
     }
 
-    campaign.raisedAmount = (campaign.raisedAmount || 0) + amount;
+    campaign.raisedAmount = (campaign.raisedAmount || 0) + parsedAmount;
 
     if (!campaign.supporters.includes(req.user.id)) {
       campaign.supporters.push(req.user.id);
@@ -337,11 +481,11 @@ app.post("/transactions", verifyToken, async (req, res) => {
     const transaction = await Transaction.create({
       user: req.user.id,
       campaign: campaignId,
-      amount,
+      amount: parsedAmount,
       provider: req.user.username,
       status: "completed",
-      message: message || "",
-      paymentId: uuidv4(),
+      message: typeof message === "string" ? message.trim() : "",
+      paymentId,
     });
 
     const user = await User.findById(req.user.id);
@@ -361,8 +505,8 @@ app.post("/transactions", verifyToken, async (req, res) => {
     io.to(room).emit("new_backing", {
       campaignId,
       backer: req.user.username,
-      amount,
-      message,
+      amount: parsedAmount,
+      message: transaction.message,
     });
 
     res.status(201).json({
@@ -430,9 +574,7 @@ app.get("/admin/users", verifyToken, async (req, res) => {
 
   try {
     const users = await User.find({}, "-password");
-    console.log(users);
     res.json(users);
-
   } catch (err) {
     res.status(500).json({ message: "Failed to fetch users" });
   }
@@ -442,6 +584,14 @@ app.get("/admin/users", verifyToken, async (req, res) => {
 app.delete("/admin/users/:id", verifyToken, async (req, res) => {
   if (req.user.role !== "admin")
     return res.status(403).json({ message: "Forbidden" });
+
+  if (!isValidObjectId(req.params.id))
+    return res.status(400).json({ message: "Invalid user ID" });
+
+  if (req.params.id === req.user.id)
+    return res
+      .status(400)
+      .json({ message: "Cannot delete your own admin account" });
 
   try {
     await User.findByIdAndDelete(req.params.id);
@@ -469,6 +619,9 @@ app.delete("/admin/campaigns/:id", verifyToken, async (req, res) => {
   if (req.user.role !== "admin")
     return res.status(403).json({ message: "Forbidden" });
 
+  if (!isValidObjectId(req.params.id))
+    return res.status(400).json({ message: "Invalid campaign ID" });
+
   try {
     await Campaign.findByIdAndDelete(req.params.id);
     res.json({ message: "Campaign deleted" });
@@ -490,15 +643,12 @@ app.get("/campaigns", async (req, res) => {
 app.get("/campaigns/:id", async (req, res) => {
   const { id } = req.params;
 
-  if (!mongoose.Types.ObjectId.isValid(id)) {
+  if (!isValidObjectId(id)) {
     return res.status(400).json({ message: "Invalid campaign ID format" });
   }
 
   try {
-    const campaign = await Campaign.findById(id).populate(
-      "owner",
-      "username email"
-    );
+    const campaign = await Campaign.findById(id).populate("owner", "username");
 
     if (!campaign) {
       return res.status(404).json({ message: "Campaign not found" });
@@ -513,10 +663,14 @@ app.get("/campaigns/:id", async (req, res) => {
 
 // Get all transactions for a specific campaign
 app.get("/campaigns/:id/transactions", async (req, res) => {
+  if (!isValidObjectId(req.params.id)) {
+    return res.status(400).json({ message: "Invalid campaign ID format" });
+  }
+
   try {
     const transactions = await Transaction.find({ campaign: req.params.id })
-      .sort({ createdAt: -1 })
-      .populate("user", "username");
+      .select("amount provider message createdAt")
+      .sort({ createdAt: -1 });
     res.json(transactions);
   } catch (err) {
     console.error("Error fetching campaign transactions:", err.message);
@@ -541,22 +695,53 @@ const io = new Server(server, {
 
 app.set("io", io);
 
-io.on("connection", (socket) => {
-  console.log("🧩 Socket connected:", socket.id);
+const parseCookies = (cookieHeader = "") => {
+  return cookieHeader.split(";").reduce((acc, part) => {
+    const [key, ...rest] = part.trim().split("=");
+    if (key) acc[key] = decodeURIComponent(rest.join("="));
+    return acc;
+  }, {});
+};
 
-  socket.on("join", (userId) => {
-    socket.join(userId);
-  });
+io.use((socket, next) => {
+  const cookies = parseCookies(socket.handshake.headers.cookie);
+  const token = cookies.token;
+  if (!token) {
+    return next(new Error("Unauthorized: No token"));
+  }
+  try {
+    socket.user = jwt.verify(token, process.env.JWT_SECRET);
+    next();
+  } catch {
+    next(new Error("Unauthorized: Invalid token"));
+  }
+});
+
+io.on("connection", (socket) => {
+  if (socket.user?.id) {
+    socket.join(socket.user.id);
+  }
 });
 
 app.get("/invoice/:transactionId", verifyToken, async (req, res) => {
+  if (!isValidObjectId(req.params.transactionId)) {
+    return res.status(400).json({ message: "Invalid transaction ID" });
+  }
+
   try {
     const transaction = await Transaction.findById(
       req.params.transactionId
-    ).populate("campaign");
+    ).populate("campaign", "title");
 
     if (!transaction)
       return res.status(404).json({ message: "Transaction not found" });
+
+    if (
+      transaction.user.toString() !== req.user.id &&
+      req.user.role !== "admin"
+    ) {
+      return res.status(403).json({ message: "Forbidden" });
+    }
 
     const doc = new PDFDocument();
     res.setHeader("Content-Type", "application/pdf");
@@ -570,9 +755,11 @@ app.get("/invoice/:transactionId", verifyToken, async (req, res) => {
     doc.fontSize(12).text(`Transaction ID: ${transaction._id}`);
     doc.text(`Date: ${new Date(transaction.createdAt).toLocaleString()}`);
     doc.text(`Backer: ${transaction.provider}`);
-    doc.text(`Campaign: ${transaction.campaign.title}`);
+    doc.text(
+      `Campaign: ${transaction.campaign?.title || "Campaign Unavailable"}`
+    );
     doc.text(`Amount: ₹${transaction.amount}`);
-    doc.text(`Message: ${transaction.message}`);
+    doc.text(`Message: ${transaction.message || "-"}`);
     doc
       .moveDown()
       .text("Thank you for supporting this cause!", { align: "center" });
@@ -586,6 +773,19 @@ app.get("/invoice/:transactionId", verifyToken, async (req, res) => {
 });
 
 const RoleRequest = require("./models/RoleRequest");
+
+app.get("/check-upgrade-request", verifyToken, async (req, res) => {
+  try {
+    const existing = await RoleRequest.findOne({
+      user: req.user.id,
+      status: "pending",
+    });
+    res.json({ requested: Boolean(existing) });
+  } catch (err) {
+    console.error("Check upgrade request error:", err.message);
+    res.status(500).json({ message: "Server error" });
+  }
+});
 
 app.post("/request-campaign-owner", verifyToken, async (req, res) => {
   try {
@@ -625,7 +825,8 @@ app.get("/admin/upgrade-requests", verifyToken, async (req, res) => {
 
   try {
     const requests = await RoleRequest.find({ status: "pending" }).populate(
-      "user"
+      "user",
+      "username email role"
     );
     res.json(requests);
   } catch (err) {
@@ -641,6 +842,9 @@ app.post(
   async (req, res) => {
     if (req.user.role !== "admin")
       return res.status(403).json({ message: "Forbidden" });
+
+    if (!isValidObjectId(req.params.id))
+      return res.status(400).json({ message: "Invalid request ID" });
 
     try {
       const request = await RoleRequest.findById(req.params.id);
@@ -669,6 +873,9 @@ app.post(
 app.delete("/admin/upgrade-requests/:id", verifyToken, async (req, res) => {
   if (req.user.role !== "admin")
     return res.status(403).json({ message: "Forbidden" });
+
+  if (!isValidObjectId(req.params.id))
+    return res.status(400).json({ message: "Invalid request ID" });
 
   try {
     const request = await RoleRequest.findById(req.params.id);
@@ -707,6 +914,9 @@ app.patch(
   async (req, res) => {
     if (req.user.role !== "admin")
       return res.status(403).json({ message: "Forbidden" });
+
+    if (!isValidObjectId(req.params.id))
+      return res.status(400).json({ message: "Invalid user ID" });
 
     try {
       const user = await User.findById(req.params.id);
