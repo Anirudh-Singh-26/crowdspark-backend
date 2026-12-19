@@ -18,7 +18,6 @@
     "dotenv": "^17.0.0",
     "express": "^5.1.0",
     "express-rate-limit": "^7.5.1",
-    "express-session": "^1.18.1",
     "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.16.1",
@@ -27,7 +26,6 @@
     "pdfkit": "^0.17.1",
     "razorpay": "^2.9.6",
     "socket.io": "^4.8.1",
-    "streamifier": "^0.1.1",
-    "uuid": "^11.1.0"
+    "streamifier": "^0.1.1"
   }
 }

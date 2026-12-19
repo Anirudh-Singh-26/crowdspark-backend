@@ -465,18 +465,23 @@ app.post("/transactions", verifyToken, async (req, res) => {
         .json({ message: "Payment has already been recorded" });
     }
 
-    const campaign = await Campaign.findById(campaignId);
+    const campaign = await Campaign.findOneAndUpdate(
+      {
+        _id: campaignId,
+        status: "active",
+        deadline: { $gt: new Date() },
+      },
+      {
+        $inc: { raisedAmount: parsedAmount },
+        $addToSet: { supporters: req.user.id },
+      },
+      { new: true }
+    );
     if (!campaign) {
-      return res.status(404).json({ message: "Campaign not found" });
+      return res
+        .status(404)
+        .json({ message: "Campaign not found, inactive, or past deadline" });
     }
-
-    campaign.raisedAmount = (campaign.raisedAmount || 0) + parsedAmount;
-
-    if (!campaign.supporters.includes(req.user.id)) {
-      campaign.supporters.push(req.user.id);
-    }
-
-    await campaign.save();
 
     const transaction = await Transaction.create({
       user: req.user.id,
@@ -488,16 +493,9 @@ app.post("/transactions", verifyToken, async (req, res) => {
       paymentId,
     });
 
-    const user = await User.findById(req.user.id);
-    if (user) {
-      if (!Array.isArray(user.backedCampaigns)) {
-        user.backedCampaigns = [];
-      }
-      if (!user.backedCampaigns.includes(campaignId)) {
-        user.backedCampaigns.push(campaignId);
-        await user.save();
-      }
-    }
+    await User.findByIdAndUpdate(req.user.id, {
+      $addToSet: { backedCampaigns: campaignId },
+    });
 
     const io = req.app.get("io");
     const room = campaign.owner.toString();
@@ -594,7 +592,14 @@ app.delete("/admin/users/:id", verifyToken, async (req, res) => {
       .json({ message: "Cannot delete your own admin account" });
 
   try {
-    await User.findByIdAndDelete(req.params.id);
+    const deletedUser = await User.findByIdAndDelete(req.params.id);
+    if (!deletedUser) {
+      return res.status(404).json({ message: "User not found" });
+    }
+    await Promise.all([
+      RoleRequest.deleteMany({ user: req.params.id }),
+      Campaign.deleteMany({ owner: req.params.id }),
+    ]);
     res.json({ message: "User deleted" });
   } catch (err) {
     res.status(500).json({ message: "Failed to delete user" });
@@ -623,7 +628,14 @@ app.delete("/admin/campaigns/:id", verifyToken, async (req, res) => {
     return res.status(400).json({ message: "Invalid campaign ID" });
 
   try {
-    await Campaign.findByIdAndDelete(req.params.id);
+    const deletedCampaign = await Campaign.findByIdAndDelete(req.params.id);
+    if (!deletedCampaign) {
+      return res.status(404).json({ message: "Campaign not found" });
+    }
+    await User.updateMany(
+      { backedCampaigns: req.params.id },
+      { $pull: { backedCampaigns: req.params.id } }
+    );
     res.json({ message: "Campaign deleted" });
   } catch (err) {
     res.status(500).json({ message: "Failed to delete campaign" });
