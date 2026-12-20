@@ -23,6 +23,17 @@ const userSchema = new mongoose.Schema(
       enum: ["admin", "campaignOwner", "backer"],
       default: "backer",
     },
+    bio: {
+      type: String,
+      default: "",
+      maxlength: 400,
+      trim: true,
+    },
+    avatar: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     campaigns: [
       {
         type: mongoose.Schema.Types.ObjectId,
@@ -30,6 +41,12 @@ const userSchema = new mongoose.Schema(
       },
     ],
     backedCampaigns: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Campaign",
+      },
+    ],
+    savedCampaigns: [
       {
         type: mongoose.Schema.Types.ObjectId,
         ref: "Campaign",

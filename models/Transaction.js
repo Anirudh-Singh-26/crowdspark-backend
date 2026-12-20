@@ -32,8 +32,22 @@ const transactionSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    tierId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+    tierTitle: {
+      type: String,
+      default: "",
+      trim: true,
+      maxlength: 80,
+    },
   },
   { timestamps: true }
 );
+
+transactionSchema.index({ campaign: 1, createdAt: -1 });
+transactionSchema.index({ user: 1, createdAt: -1 });
+transactionSchema.index({ paymentId: 1 });
 
 module.exports = mongoose.model("Transaction", transactionSchema);
