@@ -20,6 +20,13 @@ const Notification = require("./models/Notification");
 const Message = require("./models/Message");
 const CampaignUpdate = require("./models/CampaignUpdate");
 const PDFDocument = require("pdfkit");
+const {
+  buildReceiptNumber,
+  buildCsvBuffer,
+  dateStamp,
+  renderContributionReceiptPDF,
+  renderAnalyticsReportPDF,
+} = require("./utils/exportHelpers");
 const multer = require("multer");
 const cloudinary = require("./middleware/cloudinary");
 const { Readable } = require("stream");
@@ -260,6 +267,7 @@ app.use(
       return callback(null, false);
     },
     credentials: true, // enable Access-Control-Allow-Credentials
+    exposedHeaders: ["Content-Disposition"],
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: [
       "Content-Type",
@@ -1543,46 +1551,72 @@ app.get("/invoice/:transactionId", verifyToken, async (req, res) => {
   }
 
   try {
-    const transaction = await Transaction.findById(
-      req.params.transactionId
-    ).populate("campaign", "title");
+    const transaction = await Transaction.findById(req.params.transactionId)
+      .populate("campaign", "title category owner")
+      .populate("user", "username email")
+      .lean();
 
-    if (!transaction)
+    if (!transaction) {
       return res.status(404).json({ message: "Transaction not found" });
+    }
 
-    if (
-      transaction.user.toString() !== req.user.id &&
-      req.user.role !== "admin"
-    ) {
+    const backerId = transaction.user?._id?.toString() || transaction.user?.toString();
+    const campaignOwnerId = transaction.campaign?.owner?.toString() || "";
+    const isBacker = backerId && backerId === req.user.id;
+    const isCampaignOwner = campaignOwnerId && campaignOwnerId === req.user.id;
+    const isAdmin = req.user.role === "admin";
+
+    if (!isBacker && !isCampaignOwner && !isAdmin) {
       return res.status(403).json({ message: "Forbidden" });
     }
 
-    const doc = new PDFDocument();
+    let owner = null;
+    if (campaignOwnerId && isValidObjectId(campaignOwnerId)) {
+      owner = await User.findById(campaignOwnerId).select("username").lean();
+    }
+
+    const receiptNo = buildReceiptNumber(transaction);
+    const filename = `fundora-receipt-${receiptNo}.pdf`;
+
     res.setHeader("Content-Type", "application/pdf");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename=invoice-${transaction._id}.pdf`
-    );
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
 
-    doc.fontSize(20).text("Fundora - Donation Invoice", { align: "center" });
-    doc.moveDown();
-    doc.fontSize(12).text(`Transaction ID: ${transaction._id}`);
-    doc.text(`Date: ${new Date(transaction.createdAt).toLocaleString()}`);
-    doc.text(`Backer: ${transaction.provider}`);
-    doc.text(
-      `Campaign: ${transaction.campaign?.title || "Campaign Unavailable"}`
-    );
-    doc.text(`Amount: ₹${transaction.amount}`);
-    doc.text(`Message: ${transaction.message || "-"}`);
-    doc
-      .moveDown()
-      .text("Thank you for supporting this cause!", { align: "center" });
+    const doc = new PDFDocument({
+      size: "A4",
+      margin: 0,
+      bufferPages: true,
+      info: {
+        Title: `Fundora Receipt ${receiptNo}`,
+        Author: "Fundora",
+        Subject: "Official Contribution Receipt",
+      },
+    });
 
-    doc.end();
+    doc.on("error", (streamErr) => {
+      console.error("Invoice stream error:", streamErr.message);
+      if (!res.headersSent) {
+        res.status(500).json({ message: "Error generating invoice" });
+      } else {
+        res.end();
+      }
+    });
+
+    // Always pipe BEFORE writing content and ending the document
     doc.pipe(res);
+    renderContributionReceiptPDF(doc, {
+      transaction,
+      campaign: transaction.campaign,
+      backer: transaction.user,
+      owner,
+    });
+    doc.end();
   } catch (err) {
-    console.error("Invoice error:", err);
-    res.status(500).json({ message: "Error generating invoice" });
+    console.error("Invoice error:", err.message);
+    if (!res.headersSent) {
+      res.status(500).json({ message: "Error generating invoice" });
+    }
   }
 });
 
@@ -2046,7 +2080,8 @@ app.get("/me/export", verifyToken, async (req, res) => {
     ]);
 
     if (format === "csv") {
-      const header = [
+      const headers = [
+        "Receipt No",
         "Transaction ID",
         "Payment ID",
         "Campaign",
@@ -2055,29 +2090,29 @@ app.get("/me/export", verifyToken, async (req, res) => {
         "Amount (INR)",
         "Status",
         "Message",
-        "Date",
-      ].join(",");
+        "Date (ISO)",
+      ];
 
-      const rows = contributions.map((tx) =>
-        [
-          csvEscape(tx._id),
-          csvEscape(tx.paymentId),
-          csvEscape(tx.campaign?.title || "Unavailable Campaign"),
-          csvEscape(tx.campaign?.category || ""),
-          csvEscape(tx.tierTitle || ""),
-          csvEscape(tx.amount),
-          csvEscape(tx.status),
-          csvEscape(tx.message || ""),
-          csvEscape(tx.createdAt ? new Date(tx.createdAt).toISOString() : ""),
-        ].join(",")
-      );
+      const rows = contributions.map((tx) => [
+        buildReceiptNumber(tx),
+        tx._id,
+        tx.paymentId,
+        tx.campaign?.title || "Unavailable Campaign",
+        tx.campaign?.category || "",
+        tx.tierTitle || "",
+        Number(tx.amount || 0).toFixed(2),
+        tx.status,
+        tx.message || "",
+        tx.createdAt ? new Date(tx.createdAt).toISOString() : "",
+      ]);
 
+      const csvBuffer = buildCsvBuffer(headers, rows);
+      const filename = `fundora-my-contributions-${dateStamp()}.csv`;
       res.setHeader("Content-Type", "text/csv; charset=utf-8");
-      res.setHeader(
-        "Content-Disposition",
-        'attachment; filename="fundora-my-contributions.csv"'
-      );
-      return res.send([header, ...rows].join("\n"));
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      return res.send(csvBuffer);
     }
 
     const payload = {
@@ -2780,148 +2815,271 @@ app.post("/campaigns/:id/save", verifyToken, async (req, res) => {
   }
 });
 
-// --------------------- CREATOR & ADMIN ANALYTICS + CSV EXPORT ---------------------
+// --------------------- CREATOR & ADMIN ANALYTICS + PDF/CSV EXPORTS ---------------------
+const CANONICAL_CATEGORY_MAP = new Map([
+  ["health", "Health"],
+  ["education", "Education"],
+  ["environment", "Environment"],
+  ["technology", "Technology"],
+  ["community", "Community"],
+  ["arts", "Arts"],
+  ["other", "Other"],
+]);
+
+const normalizeAnalyticsCategory = (raw) =>
+  CANONICAL_CATEGORY_MAP.get(String(raw || "").trim().toLowerCase()) || "Other";
+
+async function computeAnalyticsPayload(user) {
+  const campaignFilter = user.role === "admin" ? {} : { owner: user.id };
+  const campaigns = await Campaign.find(campaignFilter).lean();
+  const campaignIds = campaigns.map((c) => c._id);
+
+  const transactions =
+    campaignIds.length > 0
+      ? await Transaction.find({
+          campaign: { $in: campaignIds },
+          status: "completed",
+        })
+          .sort({ createdAt: -1 })
+          .lean()
+      : [];
+
+  const totalRaised = campaigns.reduce(
+    (sum, c) => sum + (Number(c.raisedAmount) || 0),
+    0
+  );
+  const totalGoal = campaigns.reduce(
+    (sum, c) => sum + (Number(c.goalAmount) || 0),
+    0
+  );
+  const totalTxAmount = transactions.reduce(
+    (sum, t) => sum + (Number(t.amount) || 0),
+    0
+  );
+  const avgPledge =
+    transactions.length > 0 ? Math.round(totalTxAmount / transactions.length) : 0;
+
+  const supporterIds = new Set();
+  campaigns.forEach((c) =>
+    (c.supporters || []).forEach((sid) => supporterIds.add(String(sid)))
+  );
+
+  const now = Date.now();
+  const activeCampaigns = campaigns.filter(
+    (c) =>
+      c.status === "active" &&
+      (!c.deadline || new Date(c.deadline).getTime() > now)
+  ).length;
+  const completedCampaigns = campaigns.filter(
+    (c) => c.status === "completed"
+  ).length;
+  const cancelledCampaigns = campaigns.filter(
+    (c) => c.status === "cancelled"
+  ).length;
+
+  // Goal attainment health buckets
+  let fullyFundedCount = 0;
+  let halfwayCount = 0;
+  let earlyCount = 0;
+  campaigns.forEach((c) => {
+    const goal = Number(c.goalAmount) || 0;
+    const ratio = goal > 0 ? (Number(c.raisedAmount) || 0) / goal : 0;
+    if (ratio >= 1) fullyFundedCount += 1;
+    else if (ratio >= 0.5) halfwayCount += 1;
+    else earlyCount += 1;
+  });
+
+  // Median pledge calculation
+  const sortedAmounts = transactions
+    .map((t) => Number(t.amount) || 0)
+    .sort((a, b) => a - b);
+  const medianPledge =
+    sortedAmounts.length === 0
+      ? 0
+      : sortedAmounts.length % 2 === 1
+      ? Math.round(sortedAmounts[Math.floor(sortedAmounts.length / 2)])
+      : Math.round(
+          (sortedAmounts[sortedAmounts.length / 2 - 1] +
+            sortedAmounts[sortedAmounts.length / 2]) /
+            2
+        );
+
+  const goalAttainmentPct =
+    totalGoal > 0 ? Math.min(Math.round((totalRaised / totalGoal) * 100), 100) : 0;
+
+  // Contribution size brackets
+  const pledgeBuckets = [
+    { label: "Under ₹1,000", count: 0, amount: 0 },
+    { label: "₹1,000–₹4,999", count: 0, amount: 0 },
+    { label: "₹5,000–₹14,999", count: 0, amount: 0 },
+    { label: "₹15,000+", count: 0, amount: 0 },
+  ];
+  transactions.forEach((tx) => {
+    const amt = Number(tx.amount) || 0;
+    const idx = amt < 1000 ? 0 : amt < 5000 ? 1 : amt < 15000 ? 2 : 3;
+    pledgeBuckets[idx].count += 1;
+    pledgeBuckets[idx].amount += amt;
+  });
+
+  // Category breakdown (strictly folds unknown/custom categories into "Other")
+  const catMap = {};
+  const titleById = {};
+  campaigns.forEach((c) => {
+    titleById[c._id.toString()] = c.title || "Campaign";
+    const cat = normalizeAnalyticsCategory(c.category);
+    if (!catMap[cat]) catMap[cat] = { category: cat, raised: 0, count: 0 };
+    catMap[cat].raised += Number(c.raisedAmount) || 0;
+    catMap[cat].count += 1;
+  });
+  const categoryBreakdown = Object.values(catMap).sort((a, b) => {
+    if (a.category === "Other" && b.category !== "Other") return 1;
+    if (b.category === "Other" && a.category !== "Other") return -1;
+    return b.raised - a.raised;
+  });
+
+  // Last 6 months funding series
+  const monthBuckets = [];
+  const monthLookup = {};
+  const refDate = new Date();
+  for (let i = 5; i >= 0; i -= 1) {
+    const d = new Date(refDate.getFullYear(), refDate.getMonth() - i, 1);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+    const label = d.toLocaleDateString("en-IN", {
+      month: "short",
+      year: "2-digit",
+    });
+    const entry = { key, month: label, amount: 0, count: 0 };
+    monthBuckets.push(entry);
+    monthLookup[key] = entry;
+  }
+
+  transactions.forEach((tx) => {
+    if (!tx.createdAt) return;
+    const d = new Date(tx.createdAt);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+    if (monthLookup[key]) {
+      monthLookup[key].amount += Number(tx.amount) || 0;
+      monthLookup[key].count += 1;
+    }
+  });
+
+  const topCampaigns = [...campaigns]
+    .sort((a, b) => (Number(b.raisedAmount) || 0) - (Number(a.raisedAmount) || 0))
+    .slice(0, 6)
+    .map((c) => ({
+      _id: c._id.toString(),
+      title: c.title,
+      category: normalizeAnalyticsCategory(c.category),
+      raisedAmount: Number(c.raisedAmount) || 0,
+      goalAmount: Number(c.goalAmount) || 0,
+      supportersCount: Array.isArray(c.supporters) ? c.supporters.length : 0,
+      status: c.status,
+    }));
+
+  const recentTransactions = transactions.slice(0, 8).map((tx) => ({
+    _id: tx._id.toString(),
+    campaignId: tx.campaign ? tx.campaign.toString() : "",
+    campaignTitle: titleById[tx.campaign?.toString()] || "Unavailable Campaign",
+    backer: tx.provider || "Supporter",
+    tierTitle: tx.tierTitle || "",
+    amount: Number(tx.amount) || 0,
+    createdAt: tx.createdAt || null,
+  }));
+
+  return {
+    scope: user.role === "admin" ? "platform" : "owner",
+    summary: {
+      totalRaised,
+      totalGoal,
+      goalAttainmentPct,
+      avgPledge,
+      medianPledge,
+      totalTransactions: transactions.length,
+      uniqueSupporters: supporterIds.size,
+      totalCampaigns: campaigns.length,
+      activeCampaigns,
+      completedCampaigns,
+      cancelledCampaigns,
+      fullyFundedCount,
+    },
+    goalBuckets: {
+      fullyFunded: fullyFundedCount,
+      halfway: halfwayCount,
+      early: earlyCount,
+    },
+    pledgeBuckets,
+    categoryBreakdown,
+    monthlySeries: monthBuckets.map(({ month, amount, count }) => ({
+      month,
+      amount,
+      count,
+    })),
+    topCampaigns,
+    recentTransactions,
+  };
+}
+
 app.get("/analytics", verifyToken, async (req, res) => {
   if (!["campaignOwner", "admin"].includes(req.user.role)) {
     return res.status(403).json({ message: "Forbidden" });
   }
 
   try {
-    const campaignFilter =
-      req.user.role === "admin" ? {} : { owner: req.user.id };
-    const campaigns = await Campaign.find(campaignFilter).lean();
-    const campaignIds = campaigns.map((c) => c._id);
-
-    const transactions =
-      campaignIds.length > 0
-        ? await Transaction.find({
-            campaign: { $in: campaignIds },
-            status: "completed",
-          })
-            .sort({ createdAt: -1 })
-            .lean()
-        : [];
-
-    const totalRaised = campaigns.reduce(
-      (sum, c) => sum + (Number(c.raisedAmount) || 0),
-      0
-    );
-    const totalGoal = campaigns.reduce(
-      (sum, c) => sum + (Number(c.goalAmount) || 0),
-      0
-    );
-    const totalTxAmount = transactions.reduce(
-      (sum, t) => sum + (Number(t.amount) || 0),
-      0
-    );
-    const avgPledge =
-      transactions.length > 0
-        ? Math.round(totalTxAmount / transactions.length)
-        : 0;
-
-    const supporterIds = new Set();
-    campaigns.forEach((c) =>
-      (c.supporters || []).forEach((sid) => supporterIds.add(String(sid)))
-    );
-
-    const now = Date.now();
-    const activeCampaigns = campaigns.filter(
-      (c) =>
-        c.status === "active" &&
-        (!c.deadline || new Date(c.deadline).getTime() > now)
-    ).length;
-    const completedCampaigns = campaigns.filter(
-      (c) => c.status === "completed"
-    ).length;
-
-    // Category breakdown
-    const catMap = {};
-    campaigns.forEach((c) => {
-      const cat = (c.category || "Other").trim();
-      if (!catMap[cat]) catMap[cat] = { category: cat, raised: 0, count: 0 };
-      catMap[cat].raised += Number(c.raisedAmount) || 0;
-      catMap[cat].count += 1;
-    });
-    const categoryBreakdown = Object.values(catMap).sort(
-      (a, b) => b.raised - a.raised
-    );
-
-    // Last 6 months funding series
-    const monthBuckets = [];
-    const monthLookup = {};
-    const refDate = new Date();
-    for (let i = 5; i >= 0; i -= 1) {
-      const d = new Date(refDate.getFullYear(), refDate.getMonth() - i, 1);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(
-        2,
-        "0"
-      )}`;
-      const label = d.toLocaleDateString("en-IN", {
-        month: "short",
-        year: "2-digit",
-      });
-      const entry = { key, month: label, amount: 0, count: 0 };
-      monthBuckets.push(entry);
-      monthLookup[key] = entry;
-    }
-
-    transactions.forEach((tx) => {
-      if (!tx.createdAt) return;
-      const d = new Date(tx.createdAt);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(
-        2,
-        "0"
-      )}`;
-      if (monthLookup[key]) {
-        monthLookup[key].amount += Number(tx.amount) || 0;
-        monthLookup[key].count += 1;
-      }
-    });
-
-    const topCampaigns = [...campaigns]
-      .sort((a, b) => (Number(b.raisedAmount) || 0) - (Number(a.raisedAmount) || 0))
-      .slice(0, 5)
-      .map((c) => ({
-        _id: c._id.toString(),
-        title: c.title,
-        category: c.category,
-        raisedAmount: Number(c.raisedAmount) || 0,
-        goalAmount: Number(c.goalAmount) || 0,
-        supportersCount: Array.isArray(c.supporters) ? c.supporters.length : 0,
-        status: c.status,
-      }));
-
-    res.json({
-      scope: req.user.role === "admin" ? "platform" : "owner",
-      summary: {
-        totalRaised,
-        totalGoal,
-        avgPledge,
-        totalTransactions: transactions.length,
-        uniqueSupporters: supporterIds.size,
-        totalCampaigns: campaigns.length,
-        activeCampaigns,
-        completedCampaigns,
-      },
-      categoryBreakdown,
-      monthlySeries: monthBuckets.map(({ month, amount, count }) => ({
-        month,
-        amount,
-        count,
-      })),
-      topCampaigns,
-    });
+    const payload = await computeAnalyticsPayload(req.user);
+    res.json(payload);
   } catch (err) {
     console.error("Analytics error:", err.message);
     res.status(500).json({ message: "Failed to load analytics" });
   }
 });
 
-const csvEscape = (value) => {
-  const str = String(value ?? "");
-  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
-  return `"${safe.replace(/"/g, '""')}"`;
-};
+app.get("/analytics/report-pdf", verifyToken, async (req, res) => {
+  if (!["campaignOwner", "admin"].includes(req.user.role)) {
+    return res.status(403).json({ message: "Forbidden" });
+  }
+
+  try {
+    const payload = await computeAnalyticsPayload(req.user);
+    const filename =
+      payload.scope === "platform"
+        ? `fundora-platform-report-${dateStamp()}.pdf`
+        : `fundora-creator-report-${dateStamp()}.pdf`;
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+
+    const doc = new PDFDocument({
+      size: "A4",
+      margin: 0,
+      bufferPages: true,
+      info: {
+        Title: "Fundora Performance Report",
+        Author: "Fundora",
+        Subject: "Funding Analytics Summary",
+      },
+    });
+
+    doc.on("error", (streamErr) => {
+      console.error("Analytics PDF error:", streamErr.message);
+      if (!res.headersSent) {
+        res.status(500).json({ message: "Failed to generate PDF report" });
+      } else {
+        res.end();
+      }
+    });
+
+    doc.pipe(res);
+    renderAnalyticsReportPDF(doc, { ...payload, user: req.user });
+    doc.end();
+  } catch (err) {
+    console.error("Analytics PDF route error:", err.message);
+    if (!res.headersSent) {
+      res.status(500).json({ message: "Failed to generate PDF report" });
+    }
+  }
+});
 
 app.get("/analytics/export", verifyToken, async (req, res) => {
   if (!["campaignOwner", "admin"].includes(req.user.role)) {
@@ -2931,52 +3089,97 @@ app.get("/analytics/export", verifyToken, async (req, res) => {
   try {
     const campaignFilter =
       req.user.role === "admin" ? {} : { owner: req.user.id };
-    const campaigns = await Campaign.find(campaignFilter).select("_id title").lean();
+
+    if (req.query.campaignId && isValidObjectId(req.query.campaignId)) {
+      campaignFilter._id = req.query.campaignId;
+    }
+
+    const campaigns = await Campaign.find(campaignFilter)
+      .select("_id title category")
+      .lean();
     const campaignIds = campaigns.map((c) => c._id);
-    const titleMap = {};
+    const metaMap = {};
     campaigns.forEach((c) => {
-      titleMap[c._id.toString()] = c.title;
+      metaMap[c._id.toString()] = {
+        title: c.title,
+        category: normalizeAnalyticsCategory(c.category),
+      };
     });
+
+    const txFilter = {
+      campaign: { $in: campaignIds },
+    };
+
+    const allowedStatuses = ["completed", "pending", "failed"];
+    if (req.query.status && allowedStatuses.includes(req.query.status)) {
+      txFilter.status = req.query.status;
+    } else {
+      txFilter.status = "completed";
+    }
+
+    if (req.query.from || req.query.to) {
+      txFilter.createdAt = {};
+      if (req.query.from) {
+        const fromDate = new Date(req.query.from);
+        if (!Number.isNaN(fromDate.getTime())) txFilter.createdAt.$gte = fromDate;
+      }
+      if (req.query.to) {
+        const toDate = new Date(req.query.to);
+        if (!Number.isNaN(toDate.getTime())) txFilter.createdAt.$lte = toDate;
+      }
+      if (Object.keys(txFilter.createdAt).length === 0) {
+        delete txFilter.createdAt;
+      }
+    }
 
     const transactions =
       campaignIds.length > 0
-        ? await Transaction.find({
-            campaign: { $in: campaignIds },
-            status: "completed",
-          })
-            .sort({ createdAt: -1 })
-            .lean()
+        ? await Transaction.find(txFilter).sort({ createdAt: -1 }).lean()
         : [];
 
-    const header = [
+    const headers = [
+      "Receipt No",
       "Transaction ID",
+      "Payment ID",
       "Campaign",
+      "Category",
       "Backer",
       "Tier",
       "Amount (INR)",
+      "Status",
       "Message",
-      "Date",
-    ].join(",");
+      "Date (ISO)",
+    ];
 
-    const rows = transactions.map((t) =>
-      [
-        csvEscape(t._id),
-        csvEscape(titleMap[t.campaign?.toString()] || ""),
-        csvEscape(t.provider),
-        csvEscape(t.tierTitle || ""),
-        csvEscape(t.amount),
-        csvEscape(t.message || ""),
-        csvEscape(t.createdAt ? new Date(t.createdAt).toISOString() : ""),
-      ].join(",")
-    );
+    const rows = transactions.map((t) => {
+      const meta = metaMap[t.campaign?.toString()] || { title: "", category: "" };
+      return [
+        buildReceiptNumber(t),
+        t._id,
+        t.paymentId || "",
+        meta.title,
+        meta.category,
+        t.provider || "",
+        t.tierTitle || "",
+        Number(t.amount || 0).toFixed(2),
+        t.status || "completed",
+        t.message || "",
+        t.createdAt ? new Date(t.createdAt).toISOString() : "",
+      ];
+    });
 
-    const csv = [header, ...rows].join("\n");
+    const csvBuffer = buildCsvBuffer(headers, rows);
+    const prefix =
+      req.user.role === "admin"
+        ? "fundora-platform-contributions"
+        : "fundora-contributions";
+    const filename = `${prefix}-${dateStamp()}.csv`;
+
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="fundora-contributions.csv"`
-    );
-    res.send(csv);
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.send(csvBuffer);
   } catch (err) {
     console.error("CSV export error:", err.message);
     res.status(500).json({ message: "Failed to export CSV" });
